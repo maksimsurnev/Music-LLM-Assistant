@@ -3,5 +3,5 @@
     <Platform Name="x64" />
     <Platform Name="x86" />
   </Configurations>
-  <Project Path="Music LLM-Assistant.vcxproj" />
+  <Project Path="Music LLM-Assistant.vcxproj" Id="e1d836de-0444-4ddb-b7d7-53fbd4720000" />
 </Solution>
