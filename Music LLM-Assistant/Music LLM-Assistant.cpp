@@ -1,4 +1,5 @@
-﻿#ifdef _WIN32
+﻿#define _CRT_SECURE_NO_WARNINGS
+#ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -28,23 +29,22 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace std;
 namespace fs = std::filesystem;
 
-constexpr int TPQ = 480; // Тиков на четвертную ноту (Standard MIDI)
+constexpr int TPQ = 480; // Тиков на четвертную ноту (стандарт MIDI)
 constexpr int MAX_CORRECTION_RETRIES = 3;
 constexpr double PI = 3.14159265358979323846;
 
-// ============================================================================
-// 1. СТРУКТУРЫ ДАННЫХ
-// ============================================================================
+// --- Основные структуры данных ---
 
 struct TimedToken {
     string symbol;      // Например: "E4", "Am", "K+H", "R", "-"
     int durationTicks = 0;
-    string rawText;     // Исходная запись "E4:1/4"
+    string rawText;
 };
 
 struct MelodyInput {
@@ -61,9 +61,9 @@ struct Arrangement {
     vector<string> bassBars;
     vector<string> drumsBars;
     string dynamicsRaw;
-    int velocity = 0;         // 40..127
-    string articulation;      // legato, staccato, normal, accented
-    string dynamicsNote;      // Текстовая рекомендация
+    int velocity = 0;     // 40..127
+    string articulation;  // legato, staccato, normal, accented
+    string dynamicsNote;
 };
 
 struct ValidationReport {
@@ -82,16 +82,17 @@ struct ValidationReport {
 };
 
 struct ApiConfig {
-    string provider = "gemini"; // "gemini", "claude", "openai"
-    string model = "gemini-2.5-flash";
+    string provider = "openrouter"; // "openrouter", "gemini", "claude", "ollama"
+    string model = "google/gemma-4-31b-it:free";
     string apiKey;
-    string customHost;          // Для OpenAI-совместимых API (например, openrouter.ai)
-    string customPath;          // Например, /api/v1/chat/completions
+    string host = "openrouter.ai";
+    string path = "/api/v1/chat/completions";
     int port = 443;
     bool useHttps = true;
     double temperature = 0.3;
     double topP = 0.9;
     int maxTokens = 1024;
+    int delayMs = 0; // Пауза между запросами в пакетном режиме (для лимитов бесплатных API)
 };
 
 struct ApiResponse {
@@ -112,25 +113,58 @@ struct PipelineRunResult {
     string protocolLog;
 };
 
-// ============================================================================
-// 2. ВСПОМОГАТЕЛЬНЫЕ СТРОКОВЫЕ ФУНКЦИИ
-// ============================================================================
+// --- Кодировка и вспомогательные строковые функции ---
+
+// Автоопределение кодировки строковых литералов при сборке (UTF-8 vs CP1251)
+bool isExecUtf8() {
+    static const bool utf8 = (string("А").size() == 2);
+    return utf8;
+}
+
+#ifdef _WIN32
+wstring bytesToWide(const string& s, UINT codePage) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(codePage, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return L"";
+    wstring w(n, 0);
+    MultiByteToWideChar(codePage, 0, s.c_str(), static_cast<int>(s.size()), &w[0], n);
+    return w;
+}
+
+string wideToBytes(const wstring& w, UINT codePage) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(codePage, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return "";
+    string s(n, 0);
+    WideCharToMultiByte(codePage, 0, w.c_str(), static_cast<int>(w.size()), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+string toUtf8(const string& s) {
+    if (isExecUtf8()) return s;
+    return wideToBytes(bytesToWide(s, 1251), CP_UTF8);
+}
+
+string fromUtf8(const string& s) {
+    if (isExecUtf8()) return s;
+    return wideToBytes(bytesToWide(s, CP_UTF8), 1251);
+}
+#else
+string toUtf8(const string& s) { return s; }
+string fromUtf8(const string& s) { return s; }
+#endif
 
 string trim(const string& str) {
     size_t start = 0;
-    while (start < str.size() && isspace(static_cast<unsigned char>(str[start]))) {
-        start++;
-    }
+    while (start < str.size() && isspace(static_cast<unsigned char>(str[start]))) start++;
     size_t end = str.size();
-    while (end > start && isspace(static_cast<unsigned char>(str[end - 1]))) {
-        end--;
-    }
+    while (end > start && isspace(static_cast<unsigned char>(str[end - 1]))) end--;
     return str.substr(start, end - start);
 }
 
 string toLowerAscii(string s) {
     for (char& c : s) {
-        c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
     return s;
 }
@@ -141,9 +175,7 @@ vector<string> splitBars(const string& line) {
     string segment;
     while (getline(ss, segment, '|')) {
         string cleaned = trim(segment);
-        if (!cleaned.empty()) {
-            bars.push_back(cleaned);
-        }
+        if (!cleaned.empty()) bars.push_back(cleaned);
     }
     return bars;
 }
@@ -151,22 +183,19 @@ vector<string> splitBars(const string& line) {
 string joinBars(const vector<string>& bars) {
     ostringstream oss;
     oss << "|";
-    for (const string& bar : bars) {
-        oss << " " << bar << " |";
-    }
+    for (const string& bar : bars) oss << " " << bar << " |";
     return oss.str();
 }
 
-bool saveToFile(const string& filename, const string& content) {
+bool saveTextUtf8(const string& filename, const string& content) {
+    string utf8 = toUtf8(content);
     ofstream out(filename, ios::binary);
     if (!out.is_open()) return false;
-    out.write(content.data(), static_cast<streamsize>(content.size()));
+    out.write(utf8.data(), static_cast<streamsize>(utf8.size()));
     return out.good();
 }
 
-// ============================================================================
-// 3. МОДУЛЬ МУЗЫКАЛЬНОЙ ТЕОРИИ (ТОНАЛЬНОСТИ, ДЛИТЕЛЬНОСТИ, АККОРДЫ, НОТЫ)
-// ============================================================================
+// --- Модуль музыкальной теории (размеры, длительности, гаммы, аккорды, ударные) ---
 
 int timeSignatureToBarTicks(const string& ts) {
     if (ts == "4/4") return 4 * TPQ;       // 1920
@@ -175,7 +204,6 @@ int timeSignatureToBarTicks(const string& ts) {
     return -1;
 }
 
-// Преобразование длительности "1/4", "1/8", "3/8", "1/1" в MIDI-тики
 int parseDurationTicks(const string& durStr) {
     size_t slash = durStr.find('/');
     if (slash == string::npos) return -1;
@@ -196,29 +224,21 @@ int parseDurationTicks(const string& durStr) {
 
     if (num <= 0 || num > 16) return -1;
     if (den != 1 && den != 2 && den != 4 && den != 8 && den != 16) return -1;
-
-    int wholeTicks = 4 * TPQ; // 1920
-    return (wholeTicks / den) * num;
+    return (4 * TPQ / den) * num;
 }
 
-// Разбор токена вида "SYMBOL:NUM/DEN"
 bool parseTimedToken(const string& raw, TimedToken& out) {
     size_t colon = raw.find(':');
-    if (colon == string::npos || colon == 0 || colon + 1 >= raw.size()) {
-        return false;
-    }
-    string sym = raw.substr(0, colon);
-    string dur = raw.substr(colon + 1);
-    int ticks = parseDurationTicks(dur);
+    if (colon == string::npos || colon == 0 || colon + 1 >= raw.size()) return false;
+    int ticks = parseDurationTicks(raw.substr(colon + 1));
     if (ticks <= 0) return false;
 
-    out.symbol = sym;
+    out.symbol = raw.substr(0, colon);
     out.durationTicks = ticks;
     out.rawText = raw;
     return true;
 }
 
-// Базовый класс высоты звука (C=0 .. B=11) по имени ноты ("C", "F#", "Bb")
 int noteNameToPitchClass(const string& noteName) {
     if (noteName.empty() || noteName.size() > 2) return -1;
     int base = -1;
@@ -240,7 +260,6 @@ int noteNameToPitchClass(const string& noteName) {
     return base;
 }
 
-// Разбор ноты с октавой ("E4" -> 64, "A2" -> 45). Возвращает false при ошибке.
 bool parseNoteWithOctave(const string& sym, int& midiNote, int& octaveOut, int& pitchClassOut) {
     if (sym.size() < 2 || sym.size() > 3) return false;
     char octChar = sym.back();
@@ -248,8 +267,7 @@ bool parseNoteWithOctave(const string& sym, int& midiNote, int& octaveOut, int& 
     int octave = octChar - '0';
     if (octave < 0 || octave > 8) return false;
 
-    string namePart = sym.substr(0, sym.size() - 1);
-    int pc = noteNameToPitchClass(namePart);
+    int pc = noteNameToPitchClass(sym.substr(0, sym.size() - 1));
     if (pc < 0) return false;
 
     midiNote = (octave + 1) * 12 + pc;
@@ -259,7 +277,6 @@ bool parseNoteWithOctave(const string& sym, int& midiNote, int& octaveOut, int& 
     return true;
 }
 
-// Разбор тональности ("Am", "C", "F#m", "Bb")
 bool parseKeySignature(const string& key, int& tonicPc, bool& isMinor) {
     if (key.empty() || key.size() > 3) return false;
     isMinor = false;
@@ -274,7 +291,6 @@ bool parseKeySignature(const string& key, int& tonicPc, bool& isMinor) {
     return true;
 }
 
-// Набор ступеней лада (0..11) для заданной тональности
 set<int> getScalePitchClasses(const string& key, bool includeHarmonicSeventh = false) {
     int tonic = 0;
     bool isMinor = false;
@@ -284,17 +300,11 @@ set<int> getScalePitchClasses(const string& key, bool includeHarmonicSeventh = f
     vector<int> intervals = isMinor
         ? vector<int>{0, 2, 3, 5, 7, 8, 10}
     : vector<int>{ 0, 2, 4, 5, 7, 9, 11 };
-
-    for (int iv : intervals) {
-        scale.insert((tonic + iv) % 12);
-    }
-    if (isMinor && includeHarmonicSeventh) {
-        scale.insert((tonic + 11) % 12); // Гармоническая VII ступень (для доминанты V)
-    }
+    for (int iv : intervals) scale.insert((tonic + iv) % 12);
+    if (isMinor && includeHarmonicSeventh) scale.insert((tonic + 11) % 12);
     return scale;
 }
 
-// Проверка синтаксиса аккорда и извлечение его звуков (pitch classes 0..11)
 bool parseChordSymbol(const string& chord, int& rootPc, vector<int>& chordPcs, bool& isRest) {
     isRest = false;
     chordPcs.clear();
@@ -310,9 +320,7 @@ bool parseChordSymbol(const string& chord, int& rootPc, vector<int>& chordPcs, b
     if (mainPart.empty()) return false;
 
     size_t idx = 1;
-    if (idx < mainPart.size() && (mainPart[idx] == '#' || mainPart[idx] == 'b')) {
-        idx++;
-    }
+    if (idx < mainPart.size() && (mainPart[idx] == '#' || mainPart[idx] == 'b')) idx++;
     rootPc = noteNameToPitchClass(mainPart.substr(0, idx));
     if (rootPc < 0) return false;
 
@@ -343,9 +351,7 @@ bool parseChordSymbol(const string& chord, int& rootPc, vector<int>& chordPcs, b
     auto it = chordIntervals.find(suffix);
     if (it == chordIntervals.end()) return false;
 
-    for (int iv : it->second) {
-        chordPcs.push_back((rootPc + iv) % 12);
-    }
+    for (int iv : it->second) chordPcs.push_back((rootPc + iv) % 12);
 
     if (slashPos != string::npos) {
         int slashBassPc = noteNameToPitchClass(bassPart);
@@ -357,7 +363,6 @@ bool parseChordSymbol(const string& chord, int& rootPc, vector<int>& chordPcs, b
     return true;
 }
 
-// Проверка принадлежности аккорда заданной тональности (диатоника + гармоническая доминанта V в миноре)
 bool isChordInKey(const string& chordSymbol, const string& key) {
     int rootPc = 0;
     vector<int> pcs;
@@ -371,28 +376,24 @@ bool isChordInKey(const string& chordSymbol, const string& key) {
 
     bool isDominantInMinor = isMinor && (rootPc == (tonic + 7) % 12 || rootPc == (tonic + 11) % 12);
     set<int> allowedScale = getScalePitchClasses(key, isDominantInMinor);
-
     for (int pc : pcs) {
-        if (allowedScale.find(pc) == allowedScale.end()) {
-            return false;
-        }
+        if (allowedScale.find(pc) == allowedScale.end()) return false;
     }
     return true;
 }
 
-// Разбор токена ударных (например, "K+H", "S", "-") -> MIDI ноты перкуссии (Channel 9)
 bool parseDrumSymbol(const string& sym, vector<int>& drumMidiNotes) {
     drumMidiNotes.clear();
     if (sym.empty()) return false;
-    if (sym == "-" || sym == "R") return true; // Пауза
+    if (sym == "-" || sym == "R") return true;
 
     static const map<string, int> drumMap = {
-        { "K", 36 }, // Bass Drum 1 (бочка)
-        { "S", 38 }, // Acoustic Snare (малый)
-        { "H", 42 }, // Closed Hi-Hat (закрытый хэт)
-        { "O", 46 }, // Open Hi-Hat (открытый хэт)
-        { "C", 49 }, // Crash Cymbal 1 (крэш)
-        { "T", 45 }  // Low Tom (том)
+        { "K", 36 }, // Bass Drum 1
+        { "S", 38 }, // Acoustic Snare
+        { "H", 42 }, // Closed Hi-Hat
+        { "O", 46 }, // Open Hi-Hat
+        { "C", 49 }, // Crash Cymbal 1
+        { "T", 45 }  // Low Tom
     };
 
     stringstream ss(sym);
@@ -405,9 +406,7 @@ bool parseDrumSymbol(const string& sym, vector<int>& drumMidiNotes) {
     return !drumMidiNotes.empty();
 }
 
-// ============================================================================
-// 4. СТРОГИЙ МНОГОУРОВНЕВЫЙ ВАЛИДАТОР (МЕЛОДИЯ, АККОРДЫ, БАС, УДАРНЫЕ, ДИНАМИКА)
-// ============================================================================
+// --- Многоуровневый валидатор аранжировки ---
 
 void addErr(ValidationReport& r, bool& flag, const string& msg) {
     flag = false;
@@ -415,7 +414,6 @@ void addErr(ValidationReport& r, bool& flag, const string& msg) {
     r.messages.push_back(msg);
 }
 
-// Проверка исходной мелодии: длительности, синтаксис нот, соответствие тональности
 ValidationReport validateMelody(const MelodyInput& input) {
     ValidationReport r;
     int barTicks = timeSignatureToBarTicks(input.timeSignature);
@@ -464,14 +462,12 @@ ValidationReport validateMelody(const MelodyInput& input) {
         if (count == 0 || sumTicks != barTicks) {
             addErr(r, r.melodyValid, "Мелодия, такт " + to_string(i + 1) +
                 ": сумма длительностей (" + to_string(sumTicks) +
-                " тиков) не равна размеру " + input.timeSignature +
-                " (" + to_string(barTicks) + " тиков).");
+                ") не равна размеру " + input.timeSignature + " (" + to_string(barTicks) + ").");
         }
     }
     return r;
 }
 
-// Промежуточная валидация Шага 1 (Гармонизация: CHORDS)
 ValidationReport validateStep1Chords(const MelodyInput& input, const Arrangement& arr) {
     ValidationReport r;
     int barTicks = timeSignatureToBarTicks(input.timeSignature);
@@ -496,7 +492,7 @@ ValidationReport validateStep1Chords(const MelodyInput& input, const Arrangement
             TimedToken tt;
             if (!parseTimedToken(tok, tt)) {
                 addErr(r, r.areChordsValid, "Шаг 1, такт " + to_string(i + 1) +
-                    ": отсутствует корректная длительность в '" + tok + "' (ожидается АККОРД:ДЛИТ, напр. Am:1/1).");
+                    ": отсутствует длительность в '" + tok + "' (ожидается АККОРД:ДЛИТ, напр. Am:1/1).");
                 continue;
             }
             sumTicks += tt.durationTicks;
@@ -522,7 +518,6 @@ ValidationReport validateStep1Chords(const MelodyInput& input, const Arrangement
     return r;
 }
 
-// Находит активный аккорд в заданный момент времени внутри такта
 string findActiveChordAtTick(const string& chordBarStr, int targetTick) {
     istringstream bs(chordBarStr);
     string tok;
@@ -532,22 +527,18 @@ string findActiveChordAtTick(const string& chordBarStr, int targetTick) {
         TimedToken tt;
         if (!parseTimedToken(tok, tt)) continue;
         lastValid = tt.symbol;
-        if (targetTick >= cur && targetTick < cur + tt.durationTicks) {
-            return tt.symbol;
-        }
+        if (targetTick >= cur && targetTick < cur + tt.durationTicks) return tt.symbol;
         cur += tt.durationTicks;
     }
     return lastValid;
 }
 
-// Промежуточная валидация Шага 2 (Ритм-секция: BASS и DRUMS)
 ValidationReport validateStep2Rhythm(const MelodyInput& input, const Arrangement& arr) {
     ValidationReport r;
     int barTicks = timeSignatureToBarTicks(input.timeSignature);
     size_t expectedBars = input.melodyBars.size();
     set<int> scaleWithHarm = getScalePitchClasses(input.key, true);
 
-    // --- Проверка BASS ---
     if (arr.bassBars.empty()) {
         addErr(r, r.hasValidSyntax, "Шаг 2: не найдена строка баса (метка BASS:).");
         r.isBassValid = false;
@@ -575,7 +566,6 @@ ValidationReport validateStep2Rhythm(const MelodyInput& input, const Arrangement
                 }
                 int eventStartTick = sumTicks;
                 sumTicks += tt.durationTicks;
-
                 if (tt.symbol == "R" || tt.symbol == "-") continue;
 
                 int midi = 0, oct = 0, pc = 0;
@@ -587,7 +577,7 @@ ValidationReport validateStep2Rhythm(const MelodyInput& input, const Arrangement
                 totalBassNotes++;
                 if (oct < 1 || oct > 4) {
                     addErr(r, r.isBassValid, "Шаг 2 (BASS), такт " + to_string(i + 1) +
-                        ": нота '" + tt.symbol + "' выходит за басовый диапазон (допустимы октавы 1–4).");
+                        ": нота '" + tt.symbol + "' выходит за басовый диапазон (октавы 1-4).");
                 }
                 if (scaleWithHarm.find(pc) == scaleWithHarm.end()) {
                     addErr(r, r.isKeyCompliant, "Шаг 2 (BASS), такт " + to_string(i + 1) +
@@ -595,7 +585,6 @@ ValidationReport validateStep2Rhythm(const MelodyInput& input, const Arrangement
                     r.isBassValid = false;
                 }
 
-                // Проверка гармонического согласования сильной доли баса с аккордом такта
                 if (!checkedStrongBeat && i < arr.chordsBars.size()) {
                     checkedStrongBeat = true;
                     string activeChord = findActiveChordAtTick(arr.chordsBars[i], eventStartTick);
@@ -623,7 +612,6 @@ ValidationReport validateStep2Rhythm(const MelodyInput& input, const Arrangement
         }
     }
 
-    // --- Проверка DRUMS ---
     if (arr.drumsBars.empty()) {
         addErr(r, r.hasValidSyntax, "Шаг 2: не найдена строка ударных (метка DRUMS:).");
         r.isDrumsValid = false;
@@ -671,7 +659,6 @@ ValidationReport validateStep2Rhythm(const MelodyInput& input, const Arrangement
     return r;
 }
 
-// Разбор строки DYNAMICS: VELOCITY=96; ARTICULATION=normal; NOTE=...
 void parseDynamicsField(const string& raw, Arrangement& arr) {
     arr.dynamicsRaw = trim(raw);
     arr.velocity = 0;
@@ -700,29 +687,27 @@ void parseDynamicsField(const string& raw, Arrangement& arr) {
     }
 }
 
-// Промежуточная валидация Шага 3 (Параметры исполнения и динамика: DYNAMICS)
 ValidationReport validateStep3Dynamics(const Arrangement& arr) {
     ValidationReport r;
     if (arr.dynamicsRaw.empty()) {
-        addErr(r, r.isDynamicsValid, "Шаг 3: отсутствует строка рекомендаций и параметров исполнения (метка DYNAMICS:).");
+        addErr(r, r.isDynamicsValid, "Шаг 3: отсутствует строка параметров исполнения (метка DYNAMICS:).");
         r.hasValidSyntax = false;
         return r;
     }
     if (arr.velocity < 40 || arr.velocity > 127) {
-        addErr(r, r.isDynamicsValid, "Шаг 3 (DYNAMICS): параметр VELOCITY должен быть целым числом от 40 до 127 (получено: " +
+        addErr(r, r.isDynamicsValid, "Шаг 3 (DYNAMICS): параметр VELOCITY должен быть от 40 до 127 (получено: " +
             to_string(arr.velocity) + ").");
     }
     if (arr.articulation != "legato" && arr.articulation != "staccato" &&
         arr.articulation != "normal" && arr.articulation != "accented") {
-        addErr(r, r.isDynamicsValid, "Шаг 3 (DYNAMICS): параметр ARTICULATION должен быть одним из {legato, staccato, normal, accented}.");
+        addErr(r, r.isDynamicsValid, "Шаг 3 (DYNAMICS): ARTICULATION должен быть одним из {legato, staccato, normal, accented}.");
     }
     if (arr.dynamicsNote.size() < 15) {
-        addErr(r, r.isDynamicsValid, "Шаг 3 (DYNAMICS): поле NOTE отсутствует или слишком короткое (минимум 15 символов).");
+        addErr(r, r.isDynamicsValid, "Шаг 3 (DYNAMICS): поле NOTE отсутствует или короче 15 символов.");
     }
     return r;
 }
 
-// Итоговая комплексная валидация всей аранжировки
 ValidationReport validateArrangement(const MelodyInput& input, const Arrangement& arr) {
     ValidationReport total;
     auto merge = [&](const ValidationReport& sub) {
@@ -745,13 +730,11 @@ ValidationReport validateArrangement(const MelodyInput& input, const Arrangement
     return total;
 }
 
-// ============================================================================
-// 5. МИНИМАЛЬНЫЙ JSON И HTTPS REST API КЛИЕНТ (GEMINI / CLAUDE / OPENAI)
-// ============================================================================
+// --- JSON-утилиты и HTTPS REST API клиент (WinHTTP / curl) ---
 
-string jsonEscape(const string& s) {
+string jsonEscape(const string& utf8) {
     ostringstream o;
-    for (unsigned char c : s) {
+    for (unsigned char c : utf8) {
         switch (c) {
         case '"':  o << "\\\""; break;
         case '\\': o << "\\\\"; break;
@@ -787,70 +770,76 @@ void appendUtf8(string& out, uint32_t cp) {
     }
 }
 
-// Извлечение строкового значения по ключу JSON после указанного якоря
-string extractJsonStringAfter(const string& json, const string& anchor, const string& key) {
-    size_t pos = 0;
-    if (!anchor.empty()) {
-        pos = json.find(anchor);
-        if (pos == string::npos) pos = 0;
-    }
-    string pattern = "\"" + key + "\"";
-    pos = json.find(pattern, pos);
-    if (pos == string::npos) return "";
-    pos += pattern.size();
-
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == ':')) {
-        pos++;
-    }
-    if (pos >= json.size() || json[pos] != '"') return "";
-    pos++; // пропуск открывающей кавычки
-
-    string result;
+string readJsonStringLiteral(const string& json, size_t& pos) {
+    string out;
+    if (pos >= json.size() || json[pos] != '"') return out;
+    pos++;
     while (pos < json.size()) {
         char c = json[pos++];
         if (c == '"') break;
         if (c == '\\' && pos < json.size()) {
             char esc = json[pos++];
             switch (esc) {
-            case '"':  result.push_back('"'); break;
-            case '\\': result.push_back('\\'); break;
-            case '/':  result.push_back('/'); break;
-            case 'n':  result.push_back('\n'); break;
-            case 'r':  result.push_back('\r'); break;
-            case 't':  result.push_back('\t'); break;
+            case '"':  out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/':  out.push_back('/'); break;
+            case 'n':  out.push_back('\n'); break;
+            case 'r':  out.push_back('\r'); break;
+            case 't':  out.push_back('\t'); break;
             case 'u':
                 if (pos + 4 <= json.size()) {
                     string hexStr = json.substr(pos, 4);
                     pos += 4;
                     try {
                         uint32_t cp = static_cast<uint32_t>(stoul(hexStr, nullptr, 16));
-                        appendUtf8(result, cp);
+                        appendUtf8(out, cp);
                     }
                     catch (...) {}
                 }
                 break;
-            default: result.push_back(esc); break;
+            default: out.push_back(esc); break;
             }
         }
         else {
-            result.push_back(c);
+            out.push_back(c);
         }
     }
-    return result;
+    return out;
+}
+
+// Безопасное извлечение значения строкового JSON-ключа после заданного якоря
+string extractJsonStringAfter(const string& json, const string& anchor, const string& key) {
+    size_t pos = 0;
+    if (!anchor.empty()) {
+        pos = json.find(anchor);
+        if (pos == string::npos) pos = 0;
+        else pos += anchor.size();
+    }
+
+    while (pos < json.size()) {
+        if (json[pos] == '"') {
+            string tok = readJsonStringLiteral(json, pos);
+            size_t check = pos;
+            while (check < json.size() && isspace(static_cast<unsigned char>(json[check]))) check++;
+            if (check < json.size() && json[check] == ':' && tok == key) {
+                check++;
+                while (check < json.size() && isspace(static_cast<unsigned char>(json[check]))) check++;
+                if (check < json.size() && json[check] == '"') {
+                    return readJsonStringLiteral(json, check);
+                }
+            }
+        }
+        else {
+            pos++;
+        }
+    }
+    return "";
 }
 
 #ifdef _WIN32
-wstring toWide(const string& s) {
-    if (s.empty()) return L"";
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    wstring w(n, 0);
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &w[0], n);
-    return w;
-}
-
 ApiResponse httpPostJson(const string& host, int port, bool useHttps,
     const string& path, const vector<pair<string, string>>& headers,
-    const string& body) {
+    const string& bodyUtf8) {
     ApiResponse res;
     auto t0 = chrono::steady_clock::now();
 
@@ -859,41 +848,39 @@ ApiResponse httpPostJson(const string& host, int port, bool useHttps,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
-        res.errorMessage = "WinHttpOpen failed";
+        res.errorMessage = "Не удалось инициализировать WinHTTP.";
         return res;
     }
 
-    WinHttpSetTimeouts(hSession, 15000, 15000, 30000, 90000);
+    WinHttpSetTimeouts(hSession, 15000, 15000, 30000, 120000);
 
-    HINTERNET hConnect = WinHttpConnect(hSession, toWide(host).c_str(),
+    HINTERNET hConnect = WinHttpConnect(hSession, bytesToWide(host, CP_UTF8).c_str(),
         static_cast<INTERNET_PORT>(port), 0);
     if (!hConnect) {
         WinHttpCloseHandle(hSession);
-        res.errorMessage = "WinHttpConnect failed for host: " + host;
+        res.errorMessage = "Не удалось подключиться к хосту: " + host;
         return res;
     }
 
     DWORD flags = useHttps ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", toWide(path).c_str(),
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", bytesToWide(path, CP_UTF8).c_str(),
         nullptr, WINHTTP_NO_REFERER,
         WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!hRequest) {
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
-        res.errorMessage = "WinHttpOpenRequest failed";
+        res.errorMessage = "Не удалось создать HTTP-запрос.";
         return res;
     }
 
     string allHeaders = "Content-Type: application/json\r\n";
-    for (const auto& kv : headers) {
-        allHeaders += kv.first + ": " + kv.second + "\r\n";
-    }
-    wstring wHeaders = toWide(allHeaders);
+    for (const auto& kv : headers) allHeaders += kv.first + ": " + kv.second + "\r\n";
+    wstring wHeaders = bytesToWide(allHeaders, CP_UTF8);
 
     BOOL sent = WinHttpSendRequest(hRequest,
         wHeaders.c_str(), static_cast<DWORD>(wHeaders.size()),
-        const_cast<char*>(body.data()), static_cast<DWORD>(body.size()),
-        static_cast<DWORD>(body.size()), 0);
+        const_cast<char*>(bodyUtf8.data()), static_cast<DWORD>(bodyUtf8.size()),
+        static_cast<DWORD>(bodyUtf8.size()), 0);
 
     if (sent && WinHttpReceiveResponse(hRequest, nullptr)) {
         DWORD statusCode = 0;
@@ -916,11 +903,13 @@ ApiResponse httpPostJson(const string& host, int port, bool useHttps,
 
         res.ok = (res.httpStatus >= 200 && res.httpStatus < 300);
         if (!res.ok) {
-            res.errorMessage = "HTTP " + to_string(res.httpStatus) + ": " + res.rawBody.substr(0, 300);
+            string apiMsg = extractJsonStringAfter(res.rawBody, "\"error\"", "message");
+            res.errorMessage = "HTTP " + to_string(res.httpStatus) + ": " +
+                fromUtf8(apiMsg.empty() ? res.rawBody.substr(0, 260) : apiMsg);
         }
     }
     else {
-        res.errorMessage = "Ошибка сетевого запроса WinHTTP (код " + to_string(GetLastError()) + ").";
+        res.errorMessage = "Сетевая ошибка WinHTTP (код " + to_string(GetLastError()) + ").";
     }
 
     WinHttpCloseHandle(hRequest);
@@ -932,20 +921,20 @@ ApiResponse httpPostJson(const string& host, int port, bool useHttps,
     return res;
 }
 #else
-// Кроссплатформенный fallback через системный curl для Linux/macOS
 ApiResponse httpPostJson(const string& host, int port, bool useHttps,
     const string& path, const vector<pair<string, string>>& headers,
-    const string& body) {
+    const string& bodyUtf8) {
     ApiResponse res;
     auto t0 = chrono::steady_clock::now();
     string tmpBody = "tmp_api_payload.json";
-    saveToFile(tmpBody, body);
+    {
+        ofstream out(tmpBody, ios::binary);
+        out.write(bodyUtf8.data(), static_cast<streamsize>(bodyUtf8.size()));
+    }
 
     string url = string(useHttps ? "https://" : "http://") + host + ":" + to_string(port) + path;
     string cmd = "curl -sS -w \"\\n%{http_code}\" -X POST \"" + url + "\" -H \"Content-Type: application/json\" ";
-    for (const auto& kv : headers) {
-        cmd += "-H \"" + kv.first + ": " + kv.second + "\" ";
-    }
+    for (const auto& kv : headers) cmd += "-H \"" + kv.first + ": " + kv.second + "\" ";
     cmd += "--data-binary @" + tmpBody;
 
     FILE* pipe = popen(cmd.c_str(), "r");
@@ -969,7 +958,7 @@ ApiResponse httpPostJson(const string& host, int port, bool useHttps,
         res.rawBody = output;
     }
     res.ok = (res.httpStatus >= 200 && res.httpStatus < 300);
-    if (!res.ok) res.errorMessage = "HTTP " + to_string(res.httpStatus) + ": " + res.rawBody.substr(0, 300);
+    if (!res.ok) res.errorMessage = "HTTP " + to_string(res.httpStatus) + ": " + res.rawBody.substr(0, 260);
 
     auto t1 = chrono::steady_clock::now();
     res.latencyMs = chrono::duration_cast<chrono::milliseconds>(t1 - t0).count();
@@ -977,13 +966,13 @@ ApiResponse httpPostJson(const string& host, int port, bool useHttps,
 }
 #endif
 
-// Универсальный вызов LLM API (Gemini / Claude / OpenAI-совместимый)
 ApiResponse callLlmApi(const ApiConfig& cfg, const string& prompt) {
-    string host, path, payload;
+    string host = cfg.host, path = cfg.path, payload;
     vector<pair<string, string>> headers;
     int port = cfg.port;
     bool useHttps = cfg.useHttps;
 
+    string promptUtf8 = toUtf8(prompt);
     ostringstream tempSs, topPSs;
     tempSs << fixed << setprecision(2) << cfg.temperature;
     topPSs << fixed << setprecision(2) << cfg.topP;
@@ -993,7 +982,7 @@ ApiResponse callLlmApi(const ApiConfig& cfg, const string& prompt) {
         port = 443;
         useHttps = true;
         path = "/v1beta/models/" + cfg.model + ":generateContent?key=" + cfg.apiKey;
-        payload = "{\"contents\":[{\"parts\":[{\"text\":\"" + jsonEscape(prompt) + "\"}]}],"
+        payload = "{\"contents\":[{\"parts\":[{\"text\":\"" + jsonEscape(promptUtf8) + "\"}]}],"
             "\"generationConfig\":{\"temperature\":" + tempSs.str() +
             ",\"topP\":" + topPSs.str() +
             ",\"maxOutputTokens\":" + to_string(cfg.maxTokens) + "}}";
@@ -1008,53 +997,65 @@ ApiResponse callLlmApi(const ApiConfig& cfg, const string& prompt) {
         payload = "{\"model\":\"" + jsonEscape(cfg.model) + "\","
             "\"max_tokens\":" + to_string(cfg.maxTokens) + ","
             "\"temperature\":" + tempSs.str() + ","
-            "\"messages\":[{\"role\":\"user\",\"content\":\"" + jsonEscape(prompt) + "\"}]}";
+            "\"messages\":[{\"role\":\"user\",\"content\":\"" + jsonEscape(promptUtf8) + "\"}]}";
     }
     else {
-        // OpenAI-совместимый API (OpenRouter, OpenAI, локальный Ollama)
-        host = cfg.customHost.empty() ? "openrouter.ai" : cfg.customHost;
-        path = cfg.customPath.empty() ? "/api/v1/chat/completions" : cfg.customPath;
-        if (!cfg.apiKey.empty()) {
-            headers.push_back({ "Authorization", "Bearer " + cfg.apiKey });
+        // OpenRouter или локальный OpenAI-совместимый сервер (Ollama)
+        if (!cfg.apiKey.empty()) headers.push_back({ "Authorization", "Bearer " + cfg.apiKey });
+        if (cfg.provider == "openrouter") {
+            headers.push_back({ "HTTP-Referer", "https://github.com/maksimsurnev/Music-LLM-Assistant" });
+            headers.push_back({ "X-Title", "Music-LLM-Assistant" });
         }
         payload = "{\"model\":\"" + jsonEscape(cfg.model) + "\","
             "\"temperature\":" + tempSs.str() + ","
             "\"top_p\":" + topPSs.str() + ","
             "\"max_tokens\":" + to_string(cfg.maxTokens) + ","
-            "\"messages\":[{\"role\":\"user\",\"content\":\"" + jsonEscape(prompt) + "\"}]}";
+            "\"messages\":[{\"role\":\"user\",\"content\":\"" + jsonEscape(promptUtf8) + "\"}]}";
     }
 
-    ApiResponse res = httpPostJson(host, port, useHttps, path, headers, payload);
+    ApiResponse res;
+    for (int netTry = 0; netTry < 3; ++netTry) {
+        if (cfg.delayMs > 0 && netTry == 0) {
+            this_thread::sleep_for(chrono::milliseconds(cfg.delayMs));
+        }
+        res = httpPostJson(host, port, useHttps, path, headers, payload);
+        if (res.ok) break;
+        if (res.httpStatus == 429 || res.httpStatus == 503) {
+            cout << "  [Лимит API HTTP " << res.httpStatus << "] Пауза 4 сек перед повтором...\n";
+            this_thread::sleep_for(chrono::seconds(4));
+            continue;
+        }
+        break;
+    }
+
     if (!res.ok) return res;
 
+    string extractedUtf8;
     if (cfg.provider == "gemini") {
-        res.text = extractJsonStringAfter(res.rawBody, "\"parts\"", "text");
+        extractedUtf8 = extractJsonStringAfter(res.rawBody, "\"parts\"", "text");
     }
     else if (cfg.provider == "claude") {
-        res.text = extractJsonStringAfter(res.rawBody, "\"content\"", "text");
+        extractedUtf8 = extractJsonStringAfter(res.rawBody, "\"content\"", "text");
     }
     else {
-        res.text = extractJsonStringAfter(res.rawBody, "\"message\"", "content");
+        extractedUtf8 = extractJsonStringAfter(res.rawBody, "\"message\"", "content");
     }
 
+    res.text = fromUtf8(extractedUtf8);
     if (trim(res.text).empty()) {
         res.ok = false;
-        res.errorMessage = "Не удалось извлечь текст ответа из JSON: " + res.rawBody.substr(0, 250);
+        res.errorMessage = "Не удалось извлечь текст ответа из JSON: " + res.rawBody.substr(0, 240);
     }
     return res;
 }
 
-// ============================================================================
-// 6. ГЕНЕРАТОРЫ ПРОМПТОВ (ОДИНОЧНЫЙ, ЦЕПОЧКА ШАГОВ 1–3, АВТОИСПРАВЛЕНИЕ)
-// ============================================================================
+// --- Формирование промптов и извлечение полей ---
 
 string extractField(const string& response, const string& prefix) {
     istringstream iss(response);
     string line;
     while (getline(iss, line)) {
         string cleaned = trim(line);
-        // Убираем возможное Markdown-обрамление вокруг метки только для сравнения?
-        // Нет: требуем чистый синтаксис, чтобы честно фиксировать ошибки форматирования.
         if (cleaned.rfind(prefix, 0) == 0) {
             return trim(cleaned.substr(prefix.size()));
         }
@@ -1065,17 +1066,18 @@ string extractField(const string& response, const string& prefix) {
 string buildSinglePrompt(const MelodyInput& input) {
     string barDurExample = (input.timeSignature == "4/4") ? "1/1" : input.timeSignature;
     ostringstream oss;
-    oss << "Ты — профессиональный музыкальный аранжировщик.\n"
+    oss << "Ты - профессиональный музыкальный аранжировщик.\n"
         << "Создай полную символьную аранжировку за один шаг.\n"
         << "Параметры: Тональность=" << input.key << ", Темп=" << input.bpm
         << " BPM, Размер=" << input.timeSignature << ", Жанр=" << input.genre
         << ", Тактов=" << input.melodyBars.size() << ".\n"
         << "Мелодия: " << joinBars(input.melodyBars) << "\n\n"
-        << "Правила формата (без Markdown, без лишних пояснений):\n"
+        << "Правила формата (без Markdown и без пояснений):\n"
         << "1. Каждый элемент имеет явную длительность через ':' (1/1, 1/2, 1/4, 1/8, 1/16, 3/4, 3/8).\n"
         << "2. Сумма длительностей в каждом такте каждой дорожки строго равна " << input.timeSignature << ".\n"
         << "3. Все аккорды и басовые ноты (октавы 1-4) строго в тональности " << input.key << ".\n"
         << "4. Ударные: только K (бочка), S (малый), H (хэт), O (открытый хэт), C (крэш), T (том), - (пауза), допустим '+' (напр. K+H:1/8).\n"
+        << "5. Каждую дорожку выводи строго в ОДНУ строку без переносов.\n"
         << "Верни строго 4 строки:\n"
         << "CHORDS: | " << input.key << ":" << barDurExample << " | ...\n"
         << "BASS: | A2:1/4 ... | ...\n"
@@ -1087,18 +1089,17 @@ string buildSinglePrompt(const MelodyInput& input) {
 string buildStep1Prompt(const MelodyInput& input) {
     string barDurExample = (input.timeSignature == "4/4") ? "1/1" : input.timeSignature;
     ostringstream oss;
-    oss << "Ты — профессиональный музыкальный аранжировщик.\n"
-        << "Задача (Шаг 1 из 3 — Гармонизация): подбери аккордовую прогрессию строго под исходную мелодию.\n"
-        << "Параметры:\n"
-        << "- Тональность: " << input.key << "\n"
-        << "- Темп: " << input.bpm << " BPM, Размер: " << input.timeSignature << ", Жанр: " << input.genre << "\n"
-        << "- Количество тактов: " << input.melodyBars.size() << "\n"
-        << "- Исходная мелодия: " << joinBars(input.melodyBars) << "\n\n"
-        << "Жесткие требования:\n"
-        << "1. Ровно " << input.melodyBars.size() << " тактов, разделенных '|'.\n"
-        << "2. Каждый аккорд записывается с длительностью (напр. " << input.key << ":" << barDurExample
-        << " или два аккорда в такте через пробел). Сумма длительностей в каждом такте строго равна " << input.timeSignature << ".\n"
-        << "3. Все аккорды должны строго принадлежать диатонике тональности " << input.key << " (в миноре допустима доминанта V/V7).\n"
+    oss << "Ты - профессиональный музыкальный аранжировщик.\n"
+        << "Задача (Шаг 1 из 3 - Гармонизация): подбери аккордовую прогрессию строго под исходную мелодию.\n"
+        << "Параметры: Тональность=" << input.key << ", Темп=" << input.bpm
+        << " BPM, Размер=" << input.timeSignature << ", Жанр=" << input.genre
+        << ", Тактов=" << input.melodyBars.size() << ".\n"
+        << "Исходная мелодия: " << joinBars(input.melodyBars) << "\n\n"
+        << "Требования:\n"
+        << "1. Ровно " << input.melodyBars.size() << " тактов через '|', строго в ОДНУ строку.\n"
+        << "2. Каждый аккорд с длительностью (напр. " << input.key << ":" << barDurExample
+        << "). Сумма длительностей в каждом такте строго равна " << input.timeSignature << ".\n"
+        << "3. Все аккорды строго в диатонике тональности " << input.key << " (в миноре допустима доминанта V/V7).\n"
         << "4. Верни строго одну строку без Markdown и комментариев:\n"
         << "CHORDS: | аккорд:длит | ...\n";
     return oss.str();
@@ -1106,19 +1107,19 @@ string buildStep1Prompt(const MelodyInput& input) {
 
 string buildStep2Prompt(const MelodyInput& input, const Arrangement& arr) {
     ostringstream oss;
-    oss << "Ты — профессиональный музыкальный аранжировщик.\n"
-        << "Задача (Шаг 2 из 3 — Ритм-секция): создай партию бас-гитары и ударных строго по утвержденным аккордам.\n"
+    oss << "Ты - профессиональный музыкальный аранжировщик.\n"
+        << "Задача (Шаг 2 из 3 - Ритм-секция): создай партию бас-гитары и ударных строго по утвержденным аккордам.\n"
         << "Параметры: Тональность=" << input.key << ", Темп=" << input.bpm
         << " BPM, Размер=" << input.timeSignature << ", Жанр=" << input.genre
         << ", Тактов=" << input.melodyBars.size() << ".\n"
         << "Мелодия: " << joinBars(input.melodyBars) << "\n"
         << "Утвержденные аккорды: " << joinBars(arr.chordsBars) << "\n\n"
-        << "Жесткие требования:\n"
-        << "1. В обеих дорожках ровно " << input.melodyBars.size() << " тактов через '|'.\n"
+        << "Требования:\n"
+        << "1. В обеих дорожках ровно " << input.melodyBars.size() << " тактов через '|', каждая дорожка строго в ОДНУ строку.\n"
         << "2. В каждом такте сумма длительностей (1/1, 1/2, 1/4, 1/8, 1/16, 3/4, 3/8) строго равна " << input.timeSignature << ".\n"
         << "3. BASS: ноты с октавой 1-4 и длительностью (напр. A2:1/4), строго в тональности " << input.key
-        << "; первая звучащая нота каждого такта должна входить в аккорд этого такта.\n"
-        << "4. DRUMS: только символы K, S, H, O, C, T, - (допустимо совмещение через '+', напр. K+H:1/8).\n"
+        << "; первая звучащая нота такта должна входить в аккорд этого такта.\n"
+        << "4. DRUMS: только K, S, H, O, C, T, - (допустим '+', напр. K+H:1/8).\n"
         << "5. Верни строго две строки без Markdown:\n"
         << "BASS: | нота:длит ... | ...\n"
         << "DRUMS: | удар:длит ... | ...\n";
@@ -1127,34 +1128,32 @@ string buildStep2Prompt(const MelodyInput& input, const Arrangement& arr) {
 
 string buildStep3Prompt(const MelodyInput& input, const Arrangement& arr) {
     ostringstream oss;
-    oss << "Ты — саунд-продюсер и аранжировщик.\n"
-        << "Задача (Шаг 3 из 3 — Параметры исполнения и динамика): задай параметры исполнения MIDI и краткую инструкцию по динамике.\n"
-        << "Собранная партитура (" << input.genre << ", " << input.bpm << " BPM, " << input.key << ", " << input.timeSignature << "):\n"
+    oss << "Ты - саунд-продюсер и аранжировщик.\n"
+        << "Задача (Шаг 3 из 3 - Параметры исполнения и динамика): задай параметры исполнения MIDI и рекомендацию по динамике.\n"
+        << "Партитура (" << input.genre << ", " << input.bpm << " BPM, " << input.key << ", " << input.timeSignature << "):\n"
         << "MELODY: " << joinBars(input.melodyBars) << "\n"
         << "CHORDS: " << joinBars(arr.chordsBars) << "\n"
         << "BASS:   " << joinBars(arr.bassBars) << "\n"
         << "DRUMS:  " << joinBars(arr.drumsBars) << "\n\n"
-        << "Верни строго одну строку без Markdown в точном формате:\n"
-        << "DYNAMICS: VELOCITY=<число 40-127>; ARTICULATION=<legato|staccato|normal|accented>; NOTE=<рекомендации по тембрам и переходам, не короче 20 символов>\n";
+        << "Верни строго одну строку без Markdown:\n"
+        << "DYNAMICS: VELOCITY=<целое 40-127>; ARTICULATION=<legato|staccato|normal|accented>; NOTE=<описание от 20 символов>\n";
     return oss.str();
 }
 
 string buildCorrectionPrompt(const string& originalPrompt, const string& badResponse, const ValidationReport& err) {
     ostringstream oss;
     oss << originalPrompt << "\n\n"
-        << "Твой предыдущий ответ НЕ ПРОШЕЛ автоматическую валидацию:\n"
+        << "Твой предыдущий ответ не прошел автоматическую валидацию:\n"
         << badResponse << "\n"
-        << "Список обнаруженных ошибок:\n";
+        << "Список ошибок:\n";
     for (size_t i = 0; i < err.messages.size(); ++i) {
         oss << (i + 1) << ") " << err.messages[i] << "\n";
     }
-    oss << "\nИсправь ВСЕ перечисленные ошибки и верни только исправленный ответ в точном требуемом формате без пояснений.\n";
+    oss << "\nИсправь все перечисленные ошибки и верни только исправленный ответ в точном формате без пояснений.\n";
     return oss.str();
 }
 
-// ============================================================================
-// 7. ЭКСПОРТ В СТАНДАРТНЫЙ БИНАРНЫЙ MIDI (.mid, FORMAT 1) И АУДИО (.wav)
-// ============================================================================
+// --- Экспорт в бинарный Standard MIDI (Format 1) и аудио WAV ---
 
 struct MidiEvent {
     uint32_t absTick = 0;
@@ -1181,9 +1180,7 @@ void writeVLQ(vector<uint8_t>& buf, uint32_t value) {
     while ((value >>= 7) > 0) {
         temp[count++] = static_cast<uint8_t>((value & 0x7F) | 0x80);
     }
-    for (int i = count - 1; i >= 0; --i) {
-        buf.push_back(temp[i]);
-    }
+    for (int i = count - 1; i >= 0; --i) buf.push_back(temp[i]);
 }
 
 void appendTrackChunk(vector<uint8_t>& fileBuf, vector<MidiEvent>& events) {
@@ -1200,11 +1197,7 @@ void appendTrackChunk(vector<uint8_t>& fileBuf, vector<MidiEvent>& events) {
         writeVLQ(trackData, delta);
         trackData.insert(trackData.end(), ev.data.begin(), ev.data.end());
     }
-    // End of Track meta event
-    trackData.push_back(0x00);
-    trackData.push_back(0xFF);
-    trackData.push_back(0x2F);
-    trackData.push_back(0x00);
+    trackData.insert(trackData.end(), { 0x00, 0xFF, 0x2F, 0x00 });
 
     fileBuf.insert(fileBuf.end(), { 'M', 'T', 'r', 'k' });
     writeBigEndian32(fileBuf, static_cast<uint32_t>(trackData.size()));
@@ -1225,18 +1218,13 @@ double articulationGateFactor(const string& art) {
     return 0.85;
 }
 
-// Подбор General MIDI инструментов по жанру
 array<uint8_t, 3> chooseGenreInstruments(const string& genreRaw) {
     string g = toLowerAscii(genreRaw);
-    if (g.find("punk") != string::npos || g.find("rock") != string::npos)
-        return { 29, 30, 34 }; // Overdriven Guitar, Distortion Guitar, Picked Bass
-    if (g.find("lo-fi") != string::npos || g.find("jazz") != string::npos)
-        return { 4, 4, 33 };   // Electric Piano, Electric Piano, Fingered Bass
-    if (g.find("synth") != string::npos)
-        return { 80, 89, 38 }; // Lead Square, Warm Pad, Synth Bass
-    if (g.find("acoustic") != string::npos || g.find("folk") != string::npos)
-        return { 25, 24, 32 }; // Steel Guitar, Nylon Guitar, Acoustic Bass
-    return { 0, 0, 33 };       // Acoustic Grand Piano, Piano, Electric Bass
+    if (g.find("punk") != string::npos || g.find("rock") != string::npos) return { 29, 30, 34 };
+    if (g.find("lo-fi") != string::npos || g.find("jazz") != string::npos) return { 4, 4, 33 };
+    if (g.find("synth") != string::npos) return { 80, 89, 38 };
+    if (g.find("acoustic") != string::npos || g.find("folk") != string::npos) return { 25, 24, 32 };
+    return { 0, 0, 33 };
 }
 
 bool exportToMidi(const string& filename, const MelodyInput& input, const Arrangement& arr) {
@@ -1262,7 +1250,7 @@ bool exportToMidi(const string& filename, const MelodyInput& input, const Arrang
         static_cast<uint8_t>(usPerQuarter & 0xFF)
     } });
 
-    // Track 1: Melody (Channel 0)
+    // Track 1: Мелодия (Ch. 0)
     vector<MidiEvent> melodyTrack;
     melodyTrack.push_back({ 0, 0,{ 0xC0, instruments[0] } });
     for (size_t b = 0; b < input.melodyBars.size(); ++b) {
@@ -1284,7 +1272,7 @@ bool exportToMidi(const string& filename, const MelodyInput& input, const Arrang
         }
     }
 
-    // Track 2: Chords (Channel 1)
+    // Track 2: Аккорды (Ch. 1)
     vector<MidiEvent> chordsTrack;
     chordsTrack.push_back({ 0, 0,{ 0xC1, instruments[1] } });
     for (size_t b = 0; b < arr.chordsBars.size(); ++b) {
@@ -1300,7 +1288,7 @@ bool exportToMidi(const string& filename, const MelodyInput& input, const Arrang
             if (parseChordSymbol(tt.symbol, rootPc, pcs, isRest) && !isRest) {
                 uint32_t gate = static_cast<uint32_t>(tt.durationTicks * 0.92);
                 for (size_t k = 0; k < pcs.size(); ++k) {
-                    int midiNote = 48 + pcs[k]; // 3-я октава (C3..B3)
+                    int midiNote = 48 + pcs[k];
                     if (k > 0 && midiNote < 48 + rootPc) midiNote += 12;
                     addMidiNote(chordsTrack, 1, static_cast<uint8_t>(midiNote), cur, gate,
                         static_cast<uint8_t>(max(40, baseVel - 15)));
@@ -1310,7 +1298,7 @@ bool exportToMidi(const string& filename, const MelodyInput& input, const Arrang
         }
     }
 
-    // Track 3: Bass (Channel 2)
+    // Track 3: Бас (Ch. 2)
     vector<MidiEvent> bassTrack;
     bassTrack.push_back({ 0, 0,{ 0xC2, instruments[2] } });
     for (size_t b = 0; b < arr.bassBars.size(); ++b) {
@@ -1331,7 +1319,7 @@ bool exportToMidi(const string& filename, const MelodyInput& input, const Arrang
         }
     }
 
-    // Track 4: Drums (Channel 9 — General MIDI Percussion)
+    // Track 4: Ударные (Ch. 9 - General MIDI Percussion)
     vector<MidiEvent> drumsTrack;
     for (size_t b = 0; b < arr.drumsBars.size(); ++b) {
         uint32_t cur = static_cast<uint32_t>(b * barTicks);
@@ -1351,12 +1339,11 @@ bool exportToMidi(const string& filename, const MelodyInput& input, const Arrang
         }
     }
 
-    // Сборка заголовка MThd (Format 1, 5 дорожек, 480 TPQ)
     vector<uint8_t> midiFile;
     midiFile.insert(midiFile.end(), { 'M', 'T', 'h', 'd' });
     writeBigEndian32(midiFile, 6);
-    writeBigEndian16(midiFile, 1); // Format 1 (multi-track)
-    writeBigEndian16(midiFile, 5); // 5 tracks
+    writeBigEndian16(midiFile, 1);
+    writeBigEndian16(midiFile, 5);
     writeBigEndian16(midiFile, static_cast<uint16_t>(TPQ));
 
     appendTrackChunk(midiFile, metaTrack);
@@ -1371,7 +1358,6 @@ bool exportToMidi(const string& filename, const MelodyInput& input, const Arrang
     return out.good();
 }
 
-// Синтез полифонического WAV-превью (22050 Гц, 16-бит PCM) для мгновенного прослушивания
 bool exportToWav(const string& filename, const MelodyInput& input, const Arrangement& arr) {
     int barTicks = timeSignatureToBarTicks(input.timeSignature);
     if (barTicks <= 0) return false;
@@ -1397,16 +1383,9 @@ bool exportToWav(const string& filename, const MelodyInput& input, const Arrange
             double t = static_cast<double>(i) / sampleRate;
             double env = min(1.0, t / 0.01) * exp(-2.2 * t / max(0.05, durSec));
             double phase = 2.0 * PI * freq * t;
-            double sample = 0.0;
-            if (waveType == 0) { // Мелодия (богатый тембр)
-                sample = 0.65 * sin(phase) + 0.25 * sin(2.0 * phase) + 0.10 * sin(3.0 * phase);
-            }
-            else if (waveType == 1) { // Аккорды (мягкий пэд)
-                sample = 0.8 * sin(phase) + 0.2 * sin(2.0 * phase);
-            }
-            else { // Бас (плотный низ)
-                sample = 0.75 * sin(phase) + 0.25 * sin(2.0 * phase);
-            }
+            double sample = (waveType == 0)
+                ? (0.65 * sin(phase) + 0.25 * sin(2.0 * phase) + 0.10 * sin(3.0 * phase))
+                : (0.78 * sin(phase) + 0.22 * sin(2.0 * phase));
             mix[s0 + i] += sample * env * gain * velScale;
         }
         };
@@ -1424,18 +1403,18 @@ bool exportToWav(const string& filename, const MelodyInput& input, const Arrange
         for (size_t i = 0; i < len && s0 + i < mix.size(); ++i) {
             double t = static_cast<double>(i) / sampleRate;
             double sample = 0.0;
-            if (drumMidi == 36) { // Kick
+            if (drumMidi == 36) {
                 double f = 140.0 * exp(-22.0 * t) + 45.0;
                 sample = sin(2.0 * PI * f * t) * exp(-12.0 * t) * 0.55;
             }
-            else if (drumMidi == 38) { // Snare
+            else if (drumMidi == 38) {
                 sample = (0.4 * sin(2.0 * PI * 190.0 * t) + 0.6 * nextNoise()) * exp(-18.0 * t) * 0.38;
             }
-            else if (drumMidi == 45) { // Tom
+            else if (drumMidi == 45) {
                 double f = 130.0 * exp(-10.0 * t) + 85.0;
                 sample = sin(2.0 * PI * f * t) * exp(-10.0 * t) * 0.38;
             }
-            else { // Hi-hat / Crash
+            else {
                 double decay = (drumMidi == 49) ? 6.0 : (drumMidi == 46 ? 12.0 : 45.0);
                 sample = nextNoise() * exp(-decay * t) * 0.20;
             }
@@ -1443,7 +1422,6 @@ bool exportToWav(const string& filename, const MelodyInput& input, const Arrange
         }
         };
 
-    // Мелодия
     for (size_t b = 0; b < input.melodyBars.size(); ++b) {
         int cur = static_cast<int>(b) * barTicks;
         istringstream bs(input.melodyBars[b]);
@@ -1460,7 +1438,6 @@ bool exportToWav(const string& filename, const MelodyInput& input, const Arrange
             cur += tt.durationTicks;
         }
     }
-    // Аккорды
     for (size_t b = 0; b < arr.chordsBars.size(); ++b) {
         int cur = static_cast<int>(b) * barTicks;
         istringstream bs(arr.chordsBars[b]);
@@ -1481,7 +1458,6 @@ bool exportToWav(const string& filename, const MelodyInput& input, const Arrange
             cur += tt.durationTicks;
         }
     }
-    // Бас
     for (size_t b = 0; b < arr.bassBars.size(); ++b) {
         int cur = static_cast<int>(b) * barTicks;
         istringstream bs(arr.bassBars[b]);
@@ -1492,13 +1468,12 @@ bool exportToWav(const string& filename, const MelodyInput& input, const Arrange
             if (tt.symbol != "R" && tt.symbol != "-") {
                 int midi = 0, oct = 0, pc = 0;
                 if (parseNoteWithOctave(tt.symbol, midi, oct, pc)) {
-                    renderTone(midi, cur * secPerTick, tt.durationTicks * secPerTick * gateFactor, 0.32, 2);
+                    renderTone(midi, cur * secPerTick, tt.durationTicks * secPerTick * gateFactor, 0.32, 1);
                 }
             }
             cur += tt.durationTicks;
         }
     }
-    // Ударные
     for (size_t b = 0; b < arr.drumsBars.size(); ++b) {
         int cur = static_cast<int>(b) * barTicks;
         istringstream bs(arr.drumsBars[b]);
@@ -1514,7 +1489,6 @@ bool exportToWav(const string& filename, const MelodyInput& input, const Arrange
         }
     }
 
-    // Нормализация и запись WAV (44-байтный заголовок RIFF/WAVE)
     double peak = 0.001;
     for (double v : mix) peak = max(peak, fabs(v));
     double norm = 0.85 / peak;
@@ -1546,16 +1520,15 @@ bool exportToWav(const string& filename, const MelodyInput& input, const Arrange
     return out.good();
 }
 
-// ============================================================================
-// 8. ОРКЕСТРАТОР КОНВЕЙЕРА (АВТО-API + ЖЕСТКИЙ КОНТРОЛЬ + АВТОИСПРАВЛЕНИЕ)
-// ============================================================================
+// --- Конвейеры выполнения (Single Prompt и Prompt Chaining с автоисправлением) ---
 
 PipelineRunResult runSinglePromptPipeline(const ApiConfig& cfg, const MelodyInput& input) {
     PipelineRunResult res;
     ostringstream log;
     string prompt = buildSinglePrompt(input);
     log << "=== MODE: SINGLE_PROMPT | PROVIDER: " << cfg.provider << " | MODEL: " << cfg.model
-        << " | TEMP: " << cfg.temperature << " | TOP_P: " << cfg.topP << " ===\n";
+        << " | TEMP: " << fixed << setprecision(2) << cfg.temperature
+        << " | TOP_P: " << cfg.topP << " ===\n";
     log << "--- PROMPT ---\n" << prompt << "\n";
 
     ApiResponse api = callLlmApi(cfg, prompt);
@@ -1589,10 +1562,9 @@ PipelineRunResult runChainedPipeline(const ApiConfig& cfg, const MelodyInput& in
     PipelineRunResult res;
     ostringstream log;
     log << "=== MODE: PROMPT_CHAINING_3STEP | PROVIDER: " << cfg.provider << " | MODEL: " << cfg.model
-        << " | TEMP: " << cfg.temperature << " | TOP_P: " << cfg.topP
-        << " | MAX_RETRIES: " << MAX_CORRECTION_RETRIES << " ===\n";
+        << " | TEMP: " << fixed << setprecision(2) << cfg.temperature
+        << " | TOP_P: " << cfg.topP << " | MAX_RETRIES: " << MAX_CORRECTION_RETRIES << " ===\n";
 
-    // Предварительная проверка исходной мелодии
     ValidationReport melCheck = validateMelody(input);
     if (!melCheck.isOk()) {
         res.report = melCheck;
@@ -1601,13 +1573,13 @@ PipelineRunResult runChainedPipeline(const ApiConfig& cfg, const MelodyInput& in
         return res;
     }
 
-    // --- ШАГ 1: Гармонизация с циклом автоматического исправления ---
+    // Шаг 1: Гармонизация
     string baseP1 = buildStep1Prompt(input);
     string curP1 = baseP1;
     bool step1Ok = false;
     for (int attempt = 1; attempt <= MAX_CORRECTION_RETRIES; ++attempt) {
         res.totalAttempts++;
-        if (verbose) cout << "[Шаг 1/3 — Гармонизация] Запрос к " << cfg.model << " (попытка " << attempt << "/" << MAX_CORRECTION_RETRIES << ")...\n";
+        if (verbose) cout << "[Шаг 1/3 - Гармонизация] Запрос к " << cfg.model << " (попытка " << attempt << "/" << MAX_CORRECTION_RETRIES << ")...\n";
         log << "\n--- STEP 1 ATTEMPT " << attempt << " PROMPT ---\n" << curP1 << "\n";
 
         ApiResponse api = callLlmApi(cfg, curP1);
@@ -1615,9 +1587,6 @@ PipelineRunResult runChainedPipeline(const ApiConfig& cfg, const MelodyInput& in
         if (!api.ok) {
             log << "[API ERROR] " << api.errorMessage << "\n";
             if (verbose) cout << "[ОШИБКА API] " << api.errorMessage << "\n";
-            res.report.hasValidSyntax = false;
-            res.report.errorCount++;
-            res.report.messages.push_back("Шаг 1 API: " + api.errorMessage);
             break;
         }
         log << "--- STEP 1 RESPONSE (" << api.latencyMs << " ms) ---\n" << api.text << "\n";
@@ -1626,30 +1595,30 @@ PipelineRunResult runChainedPipeline(const ApiConfig& cfg, const MelodyInput& in
         ValidationReport v1 = validateStep1Chords(input, res.arrangement);
         if (v1.isOk()) {
             step1Ok = true;
-            if (verbose) cout << "[OK] Шаг 1 прошел валидацию (аккорды в тональности и ритме).\n";
+            if (verbose) cout << "[OK] Шаг 1 пройден (" << api.latencyMs << " мс).\n";
             break;
         }
         log << "--- STEP 1 VALIDATION FAILED (" << v1.errorCount << " errors) ---\n";
         for (const string& m : v1.messages) log << "  * " << m << "\n";
-        if (verbose) cout << "[ПОВТОР] Шаг 1 отклонен (" << v1.errorCount << " ошибок). Формируется корректирующий промпт...\n";
+        if (verbose) cout << "[ПОВТОР] Шаг 1 отклонен (ошибок: " << v1.errorCount << "). Отправка корректирующего промпта...\n";
         curP1 = buildCorrectionPrompt(baseP1, api.text, v1);
     }
 
     if (!step1Ok) {
         res.report = validateArrangement(input, res.arrangement);
-        log << "[ABORT] Шаг 1 не пройден после " << MAX_CORRECTION_RETRIES << " попыток. Переход к Шагу 2 заблокирован.\n";
+        log << "[ABORT] Шаг 1 не пройден. Переход к Шагу 2 заблокирован.\n";
         if (verbose) cout << "[ОТКЛОНЕНО] Шаг 1 не пройден. Переход к Шагу 2 заблокирован.\n";
         res.protocolLog = log.str();
         return res;
     }
 
-    // --- ШАГ 2: Ритм-секция (BASS + DRUMS) с циклом автоматического исправления ---
+    // Шаг 2: Ритм-секция (бас + ударные)
     string baseP2 = buildStep2Prompt(input, res.arrangement);
     string curP2 = baseP2;
     bool step2Ok = false;
     for (int attempt = 1; attempt <= MAX_CORRECTION_RETRIES; ++attempt) {
         res.totalAttempts++;
-        if (verbose) cout << "[Шаг 2/3 — Ритм-секция] Запрос к " << cfg.model << " (попытка " << attempt << "/" << MAX_CORRECTION_RETRIES << ")...\n";
+        if (verbose) cout << "[Шаг 2/3 - Ритм-секция] Запрос к " << cfg.model << " (попытка " << attempt << "/" << MAX_CORRECTION_RETRIES << ")...\n";
         log << "\n--- STEP 2 ATTEMPT " << attempt << " PROMPT ---\n" << curP2 << "\n";
 
         ApiResponse api = callLlmApi(cfg, curP2);
@@ -1666,30 +1635,30 @@ PipelineRunResult runChainedPipeline(const ApiConfig& cfg, const MelodyInput& in
         ValidationReport v2 = validateStep2Rhythm(input, res.arrangement);
         if (v2.isOk()) {
             step2Ok = true;
-            if (verbose) cout << "[OK] Шаг 2 прошел валидацию (бас и ударные согласованы).\n";
+            if (verbose) cout << "[OK] Шаг 2 пройден (" << api.latencyMs << " мс).\n";
             break;
         }
         log << "--- STEP 2 VALIDATION FAILED (" << v2.errorCount << " errors) ---\n";
         for (const string& m : v2.messages) log << "  * " << m << "\n";
-        if (verbose) cout << "[ПОВТОР] Шаг 2 отклонен (" << v2.errorCount << " ошибок). Формируется корректирующий промпт...\n";
+        if (verbose) cout << "[ПОВТОР] Шаг 2 отклонен (ошибок: " << v2.errorCount << "). Отправка корректирующего промпта...\n";
         curP2 = buildCorrectionPrompt(baseP2, api.text, v2);
     }
 
     if (!step2Ok) {
         res.report = validateArrangement(input, res.arrangement);
-        log << "[ABORT] Шаг 2 не пройден после " << MAX_CORRECTION_RETRIES << " попыток. Переход к Шагу 3 заблокирован.\n";
+        log << "[ABORT] Шаг 2 не пройден. Переход к Шагу 3 заблокирован.\n";
         if (verbose) cout << "[ОТКЛОНЕНО] Шаг 2 не пройден. Переход к Шагу 3 заблокирован.\n";
         res.protocolLog = log.str();
         return res;
     }
 
-    // --- ШАГ 3: Динамика и параметры исполнения с циклом автоматического исправления ---
+    // Шаг 3: Динамика и параметры исполнения
     string baseP3 = buildStep3Prompt(input, res.arrangement);
     string curP3 = baseP3;
     bool step3Ok = false;
     for (int attempt = 1; attempt <= MAX_CORRECTION_RETRIES; ++attempt) {
         res.totalAttempts++;
-        if (verbose) cout << "[Шаг 3/3 — Динамика] Запрос к " << cfg.model << " (попытка " << attempt << "/" << MAX_CORRECTION_RETRIES << ")...\n";
+        if (verbose) cout << "[Шаг 3/3 - Динамика] Запрос к " << cfg.model << " (попытка " << attempt << "/" << MAX_CORRECTION_RETRIES << ")...\n";
         log << "\n--- STEP 3 ATTEMPT " << attempt << " PROMPT ---\n" << curP3 << "\n";
 
         ApiResponse api = callLlmApi(cfg, curP3);
@@ -1705,12 +1674,12 @@ PipelineRunResult runChainedPipeline(const ApiConfig& cfg, const MelodyInput& in
         ValidationReport v3 = validateStep3Dynamics(res.arrangement);
         if (v3.isOk()) {
             step3Ok = true;
-            if (verbose) cout << "[OK] Шаг 3 прошел валидацию (параметры исполнения корректны).\n";
+            if (verbose) cout << "[OK] Шаг 3 пройден (" << api.latencyMs << " мс).\n";
             break;
         }
         log << "--- STEP 3 VALIDATION FAILED (" << v3.errorCount << " errors) ---\n";
         for (const string& m : v3.messages) log << "  * " << m << "\n";
-        if (verbose) cout << "[ПОВТОР] Шаг 3 отклонен (" << v3.errorCount << " ошибок). Формируется корректирующий промпт...\n";
+        if (verbose) cout << "[ПОВТОР] Шаг 3 отклонен (ошибок: " << v3.errorCount << "). Отправка корректирующего промпта...\n";
         curP3 = buildCorrectionPrompt(baseP3, api.text, v3);
     }
 
@@ -1723,9 +1692,7 @@ PipelineRunResult runChainedPipeline(const ApiConfig& cfg, const MelodyInput& in
     return res;
 }
 
-// ============================================================================
-// 9. ФОРМАТИРОВАНИЕ ОТЧЕТОВ, ДАТАСЕТ ИЗ 15 МЕЛОДИЙ И АВТОТЕСТ ВАЛИДАТОРА
-// ============================================================================
+// --- Вывод результатов, тестовый набор из 15 мелодий и офлайн-автотест ---
 
 string buildArrangementTableText(const MelodyInput& input, const Arrangement& arr) {
     size_t maxBars = max({ input.melodyBars.size(), arr.chordsBars.size(),
@@ -1777,12 +1744,9 @@ void printValidationReport(const ValidationReport& r) {
     cout << "Партия ударных:         " << (r.isDrumsValid ? "OK" : "ОШИБКА") << "\n";
     cout << "Параметры динамики:     " << (r.isDynamicsValid ? "OK" : "ОШИБКА") << "\n";
     cout << "Всего замечаний:        " << r.errorCount << "\n";
-    for (const string& m : r.messages) {
-        cout << " - " << m << "\n";
-    }
+    for (const string& m : r.messages) cout << " - " << m << "\n";
 }
 
-// Встроенный расширенный датасет из 15 разножанровых мелодий с явными длительностями
 vector<MelodyInput> getBenchmarkDataset15() {
     auto mk = [](string title, string genre, string key, int bpm, string ts, string mel) {
         MelodyInput m;
@@ -1809,20 +1773,17 @@ vector<MelodyInput> getBenchmarkDataset15() {
     };
 }
 
-// Самотестирование валидатора + проверка генерации MIDI и WAV (работает офлайн без API)
 void runValidatorSelfTest() {
     cout << "\n================ АВТОТЕСТ ВАЛИДАТОРА И MIDI/WAV ================\n";
     auto ds = getBenchmarkDataset15();
 
-    // Проверка целостности всех 15 мелодий датасета
     int dsOk = 0;
     for (const auto& m : ds) {
         if (validateMelody(m).isOk()) dsOk++;
     }
     cout << "[ТЕСТ 1] Проверка датасета из 15 мелодий: " << dsOk << "/15 валидны.\n";
 
-    // Тест 2: Эталонная корректная аранжировка -> должна дать 0 ошибок и создать .mid + .wav
-    MelodyInput sample = ds[0]; // Night Drive (Am, 150 BPM, 4/4)
+    MelodyInput sample = ds[0];
     Arrangement good;
     good.chordsBars = splitBars("| Am:1/1 | C:1/1 | F:1/1 | E5:1/1 |");
     good.bassBars = splitBars("| A2:1/4 A2:1/4 E2:1/4 A2:1/4 | C3:1/4 C3:1/4 G2:1/4 C3:1/4 | F2:1/4 F2:1/4 C2:1/4 F2:1/4 | E2:1/4 E2:1/4 B2:1/4 E2:1/4 |");
@@ -1835,97 +1796,100 @@ void runValidatorSelfTest() {
     if (rGood.isOk()) {
         bool midiOk = exportToMidi("demo_night_drive.mid", sample, good);
         bool wavOk = exportToWav("demo_night_drive.wav", sample, good);
-        cout << "         Экспорт MIDI (demo_night_drive.mid): " << (midiOk ? "OK" : "ОШИБКА") << "\n";
-        cout << "         Экспорт WAV  (demo_night_drive.wav): " << (wavOk ? "OK" : "ОШИБКА") << "\n";
+        cout << "         Экспорт MIDI (demo_night_drive.mid): " << (midiOk ? "OK" : "ОШИБКА");
+        if (midiOk) cout << " (" << fs::file_size("demo_night_drive.mid") << " байт)";
+        cout << "\n";
+        cout << "         Экспорт WAV  (demo_night_drive.wav): " << (wavOk ? "OK" : "ОШИБКА");
+        if (wavOk) cout << " (" << fs::file_size("demo_night_drive.wav") << " байт)";
+        cout << "\n";
     }
 
-    // Тест 3: Заведомо некорректные данные (аккорд не в тональности, мусор в басу, неверные ударные, пустая динамика)
     Arrangement bad;
-    bad.chordsBars = splitBars("| Am:1/1 | F#m:1/1 | F:1/2 | E5:1/1 |"); // F#m не в Am; F:1/2 != 4/4
-    bad.bassBars = splitBars("| F#2:1/4 A2:1/4 E2:1/4 A2:1/4 | HELLO:1/1 | C6:1/1 | E2:1/2 |"); // не в аккорде, мусор, 6-я октава, неверная длительность
-    bad.drumsBars = splitBars("| X+Y:1/4 Z:1/4 | K:1/1 | K:1/1 | K:1/1 |"); // неверные символы и длительность
-    parseDynamicsField("VELOCITY=999; ARTICULATION=fast; NOTE=ok", bad); // все 3 параметра неверны
+    bad.chordsBars = splitBars("| Am:1/1 | F#m:1/1 | F:1/2 | E5:1/1 |");
+    bad.bassBars = splitBars("| F#2:1/4 A2:1/4 E2:1/4 A2:1/4 | HELLO:1/1 | C6:1/1 | E2:1/2 |");
+    bad.drumsBars = splitBars("| X+Y:1/4 Z:1/4 | K:1/1 | K:1/1 | K:1/1 |");
+    parseDynamicsField("VELOCITY=999; ARTICULATION=fast; NOTE=ok", bad);
 
     ValidationReport rBad = validateArrangement(sample, bad);
     cout << "[ТЕСТ 3] Заведомо некорректные данные: обнаружено ошибок = " << rBad.errorCount
-        << (!rBad.isOk() ? " [ПРОЙДЕН — НЕВАЛИДНАЯ ПАРТИТУРА ОТКЛОНЕНА]" : " [СБОЙ]") << "\n";
+        << (!rBad.isOk() ? " [ПРОЙДЕН - ЭКСПОРТ ЗАБЛОКИРОВАН]" : " [СБОЙ]") << "\n";
     printValidationReport(rBad);
     cout << "================================================================\n";
 }
 
-// Настройка API-конфигурации из переменных окружения или консоли
 ApiConfig readApiConfig() {
     ApiConfig cfg;
     cout << "\n=== Настройка LLM API ===\n";
     cout << "Выберите провайдера:\n"
-        << "  1) Google Gemini API (generativelanguage.googleapis.com)\n"
-        << "  2) Anthropic Claude API (api.anthropic.com)\n"
-        << "  3) OpenAI-совместимый API (OpenRouter / локальный Ollama)\n> ";
+        << "  1) OpenRouter API (openrouter.ai — единый ключ для разных моделей)\n"
+        << "  2) Google Gemini API (generativelanguage.googleapis.com)\n"
+        << "  3) Anthropic Claude API (api.anthropic.com)\n"
+        << "  4) Локальный сервер Ollama (localhost:11434)\n> ";
     string ch;
     getline(cin, ch);
     ch = trim(ch);
 
     const char* envKey = nullptr;
     if (ch == "2") {
-        cfg.provider = "claude";
-        cfg.model = "claude-sonnet-4-5-20250929";
-        envKey = getenv("ANTHROPIC_API_KEY");
-    }
-    else if (ch == "3") {
-        cfg.provider = "openai";
-        cfg.model = "google/gemini-2.5-flash";
-        cfg.customHost = "openrouter.ai";
-        cfg.customPath = "/api/v1/chat/completions";
-        envKey = getenv("OPENAI_API_KEY");
-    }
-    else {
         cfg.provider = "gemini";
         cfg.model = "gemini-2.5-flash";
         envKey = getenv("GEMINI_API_KEY");
     }
+    else if (ch == "3") {
+        cfg.provider = "claude";
+        cfg.model = "claude-sonnet-4-5-20250929";
+        envKey = getenv("ANTHROPIC_API_KEY");
+    }
+    else if (ch == "4") {
+        cfg.provider = "ollama";
+        cfg.model = "qwen2.5:7b";
+        cfg.host = "localhost";
+        cfg.path = "/v1/chat/completions";
+        cfg.port = 11434;
+        cfg.useHttps = false;
+    }
+    else {
+        cfg.provider = "openrouter";
+        cfg.model = "google/gemma-4-31b-it:free";
+        cfg.host = "openrouter.ai";
+        cfg.path = "/api/v1/chat/completions";
+        cfg.port = 443;
+        cfg.useHttps = true;
+        envKey = getenv("OPENROUTER_API_KEY");
+        if (!envKey) envKey = getenv("OPENAI_API_KEY");
+    }
 
-    cout << "Имя модели [Enter для '" << cfg.model << "']: ";
+    cout << "Идентификатор модели [Enter для '" << cfg.model << "']: ";
     string m;
     getline(cin, m);
     if (!trim(m).empty()) cfg.model = trim(m);
 
-    if (cfg.provider == "openai") {
-        cout << "Хост [Enter для '" << cfg.customHost << "']: ";
-        string h; getline(cin, h);
-        if (!trim(h).empty()) cfg.customHost = trim(h);
-        cout << "Путь [Enter для '" << cfg.customPath << "']: ";
-        string p; getline(cin, p);
-        if (!trim(p).empty()) cfg.customPath = trim(p);
-        cout << "Порт [Enter для 443, для Ollama введите 11434]: ";
-        string pt; getline(cin, pt);
-        if (!trim(pt).empty()) {
-            try { cfg.port = stoi(trim(pt)); }
-            catch (...) {}
-            cfg.useHttps = (cfg.port == 443);
+    if (cfg.provider != "ollama") {
+        if (envKey && string(envKey).size() > 0) {
+            cfg.apiKey = envKey;
+            cout << "API-ключ загружен из переменной окружения.\n";
+        }
+        else {
+            cout << "Введите API-ключ: ";
+            getline(cin, cfg.apiKey);
+            cfg.apiKey = trim(cfg.apiKey);
         }
     }
 
-    if (envKey && string(envKey).size() > 0) {
-        cfg.apiKey = envKey;
-        cout << "API-ключ загружен из переменной окружения.\n";
-    }
-    else {
-        cout << "Введите API-ключ (для локального Ollama оставьте пустым): ";
-        getline(cin, cfg.apiKey);
-        cfg.apiKey = trim(cfg.apiKey);
-    }
-
-    cout << "Температура (0.0–1.0) [Enter для 0.3]: ";
-    string tStr; getline(cin, tStr);
+    cout << "Температура (0.0-1.0) [Enter для 0.3]: ";
+    string tStr;
+    getline(cin, tStr);
     if (!trim(tStr).empty()) {
         try { cfg.temperature = clamp(stod(trim(tStr)), 0.0, 1.0); }
         catch (...) {}
     }
 
+    if (cfg.provider == "openrouter" && cfg.model.find(":free") != string::npos) {
+        cfg.delayMs = 3200; // Соблюдение лимита 20 запросов/мин для бесплатных моделей OpenRouter
+    }
     return cfg;
 }
 
-// Ввод параметров мелодии от пользователя
 MelodyInput readUserMelody() {
     MelodyInput input;
     cout << "\n=== Ввод параметров исходной мелодии ===\n";
@@ -1938,14 +1902,16 @@ MelodyInput readUserMelody() {
         cout << "Тональность (напр. Am, C, Dm, G, F#m, Bb): ";
         getline(cin, input.key);
         input.key = trim(input.key);
-        int tpc = 0; bool isMin = false;
+        int tpc = 0;
+        bool isMin = false;
         if (parseKeySignature(input.key, tpc, isMin)) break;
         cout << "Ошибка: введите корректную тональность.\n";
     }
 
     while (true) {
         cout << "Темп в BPM (40-240): ";
-        string line; getline(cin, line);
+        string line;
+        getline(cin, line);
         try {
             input.bpm = stoi(trim(line));
             if (input.bpm >= 40 && input.bpm <= 240) break;
@@ -1971,9 +1937,10 @@ MelodyInput readUserMelody() {
     }
 
     while (true) {
-        cout << "Введите мелодию с длительностями через '|' (2–16 тактов):\n"
-            << "Пример для 4/4 Am: | E4:1/4 G4:1/4 A4:1/4 B4:1/4 | C5:1/4 B4:1/4 A4:1/4 G4:1/4 | F4:1/4 A4:1/4 C5:1/4 B4:1/4 | E4:1/4 G4:1/4 B4:1/4 E4:1/4 |\n> ";
-        string line; getline(cin, line);
+        cout << "Введите мелодию с длительностями через '|' (2-16 тактов):\n"
+            << "Пример (4/4 Am): | E4:1/4 G4:1/4 A4:1/4 B4:1/4 | C5:1/4 B4:1/4 A4:1/4 G4:1/4 | F4:1/4 A4:1/4 C5:1/4 B4:1/4 | E4:1/4 G4:1/4 B4:1/4 E4:1/4 |\n> ";
+        string line;
+        getline(cin, line);
         input.melodyBars = splitBars(line);
         ValidationReport mv = validateMelody(input);
         if (mv.isOk()) break;
@@ -1984,11 +1951,25 @@ MelodyInput readUserMelody() {
     return input;
 }
 
-// Пакетный воспроизводимый эксперимент: 15 мелодий x N прогонов (Single vs Chaining)
 void runBatchExperiment(const ApiConfig& cfg) {
     auto dataset = getBenchmarkDataset15();
-    int runsPerMelody = 2;
-    cout << "Количество повторных прогонов на каждую мелодию [Enter для 2]: ";
+    int startIdx = 1, endIdx = static_cast<int>(dataset.size()), runsPerMelody = 1;
+
+    cout << "Начальный номер мелодии (1-15) [Enter для 1]: ";
+    string sStr; getline(cin, sStr);
+    if (!trim(sStr).empty()) {
+        try { startIdx = clamp(stoi(trim(sStr)), 1, static_cast<int>(dataset.size())); }
+        catch (...) {}
+    }
+
+    cout << "Конечный номер мелодии (" << startIdx << "-15) [Enter для 15]: ";
+    string eStr; getline(cin, eStr);
+    if (!trim(eStr).empty()) {
+        try { endIdx = clamp(stoi(trim(eStr)), startIdx, static_cast<int>(dataset.size())); }
+        catch (...) {}
+    }
+
+    cout << "Повторов на каждую мелодию (1-5) [Enter для 1]: ";
     string rStr; getline(cin, rStr);
     if (!trim(rStr).empty()) {
         try { runsPerMelody = clamp(stoi(trim(rStr)), 1, 5); }
@@ -2000,24 +1981,27 @@ void runBatchExperiment(const ApiConfig& cfg) {
     for (char& c : safeModel) if (!isalnum(static_cast<unsigned char>(c))) c = '_';
 
     string csvPath = "protocols/benchmark_" + safeModel + ".csv";
-    ofstream csv(csvPath);
-    csv << "provider,model,mode,test_id,title,genre,key,time_sig,bars,run,temperature,top_p,"
-        << "attempts,syntax_ok,bars_ok,chords_ok,key_ok,bass_ok,drums_ok,dynamics_ok,"
-        << "total_errors,passed,latency_ms\n";
+    bool writeHeader = (startIdx == 1) || !fs::exists(csvPath);
+    ofstream csv(csvPath, writeHeader ? ios::trunc : ios::app);
+    if (writeHeader) {
+        csv << "provider,model,mode,test_id,title,genre,key,time_sig,bars,run,temperature,top_p,"
+            << "attempts,syntax_ok,bars_ok,chords_ok,key_ok,bass_ok,drums_ok,dynamics_ok,"
+            << "total_errors,passed,latency_ms\n";
+    }
 
-    int singlePass = 0, chainPass = 0, totalRuns = static_cast<int>(dataset.size()) * runsPerMelody;
+    int singlePass = 0, chainPass = 0;
+    int totalRuns = (endIdx - startIdx + 1) * runsPerMelody;
     int singleErrSum = 0, chainErrSum = 0, chainAttemptsSum = 0;
 
-    for (size_t i = 0; i < dataset.size(); ++i) {
+    for (int i = startIdx - 1; i < endIdx; ++i) {
         const auto& m = dataset[i];
         for (int run = 1; run <= runsPerMelody; ++run) {
-            cout << "\n[Тест " << (i + 1) << "/" << dataset.size() << " — " << m.title
+            cout << "\n[Тест " << (i + 1) << "/" << dataset.size() << " - " << m.title
                 << ", прогон " << run << "/" << runsPerMelody << "]\n";
 
-            // 1) Одиночный промпт
             PipelineRunResult sRes = runSinglePromptPipeline(cfg, m);
             string sLogFile = "protocols/" + safeModel + "_single_t" + to_string(i + 1) + "_r" + to_string(run) + ".txt";
-            saveToFile(sLogFile, sRes.protocolLog);
+            saveTextUtf8(sLogFile, sRes.protocolLog);
             if (sRes.success) singlePass++;
             singleErrSum += sRes.report.errorCount;
             csv << cfg.provider << "," << cfg.model << ",single," << (i + 1) << ",\"" << m.title
@@ -2028,13 +2012,13 @@ void runBatchExperiment(const ApiConfig& cfg) {
                 << sRes.report.isBassValid << "," << sRes.report.isDrumsValid << ","
                 << sRes.report.isDynamicsValid << "," << sRes.report.errorCount << ","
                 << sRes.success << "," << sRes.totalLatencyMs << "\n";
+            csv.flush();
             cout << "  Single-prompt: " << (sRes.success ? "OK" : "FAIL")
                 << " (ошибок=" << sRes.report.errorCount << ", " << sRes.totalLatencyMs << " мс)\n";
 
-            // 2) Трехшаговая цепочка с промежуточной валидацией и автоисправлением
             PipelineRunResult cRes = runChainedPipeline(cfg, m, false);
             string cLogFile = "protocols/" + safeModel + "_chain_t" + to_string(i + 1) + "_r" + to_string(run) + ".txt";
-            saveToFile(cLogFile, cRes.protocolLog);
+            saveTextUtf8(cLogFile, cRes.protocolLog);
             if (cRes.success) {
                 chainPass++;
                 exportToMidi("protocols/" + safeModel + "_t" + to_string(i + 1) + "_r" + to_string(run) + ".mid", m, cRes.arrangement);
@@ -2049,6 +2033,7 @@ void runBatchExperiment(const ApiConfig& cfg) {
                 << cRes.report.isBassValid << "," << cRes.report.isDrumsValid << ","
                 << cRes.report.isDynamicsValid << "," << cRes.report.errorCount << ","
                 << cRes.success << "," << cRes.totalLatencyMs << "\n";
+            csv.flush();
             cout << "  Prompt-Chain:  " << (cRes.success ? "OK" : "FAIL")
                 << " (ошибок=" << cRes.report.errorCount << ", запросов=" << cRes.totalAttempts
                 << ", " << cRes.totalLatencyMs << " мс)\n";
@@ -2056,28 +2041,36 @@ void runBatchExperiment(const ApiConfig& cfg) {
     }
 
     cout << "\n================ ИТОГИ ЭКСПЕРИМЕНТА (" << cfg.model << ") ================\n";
-    cout << "Всего прогонов в каждом режиме: " << totalRuns << " (" << dataset.size() << " мелодий x " << runsPerMelody << ")\n";
+    cout << "Диапазон мелодий: " << startIdx << "-" << endIdx << ", повторов: " << runsPerMelody
+        << " (всего " << totalRuns << " прогонов в каждом режиме)\n";
     cout << fixed << setprecision(1);
-    cout << "Single-prompt — прошли валидацию: " << singlePass << "/" << totalRuns
+    cout << "Single-prompt - прошли валидацию: " << singlePass << "/" << totalRuns
         << " (" << (100.0 * singlePass / totalRuns) << "%), ср. ошибок: "
         << (static_cast<double>(singleErrSum) / totalRuns) << "\n";
-    cout << "Prompt-Chain  — прошли валидацию: " << chainPass << "/" << totalRuns
+    cout << "Prompt-Chain  - прошли валидацию: " << chainPass << "/" << totalRuns
         << " (" << (100.0 * chainPass / totalRuns) << "%), ср. ошибок: "
         << (static_cast<double>(chainErrSum) / totalRuns) << ", ср. запросов на цикл: "
         << (static_cast<double>(chainAttemptsSum) / totalRuns) << "\n";
-    cout << "Полные протоколы и CSV сохранены в папке protocols/ (" << csvPath << ").\n";
+    cout << "Протоколы и CSV сохранены в папке protocols/ (" << csvPath << ").\n";
 }
 
-// ============================================================================
-// 10. ТОЧКА ВХОДА
-// ============================================================================
+// --- Точка входа ---
 
 int main(int argc, char* argv[]) {
 #ifdef _WIN32
-    SetConsoleCP(65001);
-    SetConsoleOutputCP(65001);
+    if (isExecUtf8()) {
+        SetConsoleCP(65001);
+        SetConsoleOutputCP(65001);
+        setlocale(LC_ALL, ".UTF-8");
+    }
+    else {
+        SetConsoleCP(1251);
+        SetConsoleOutputCP(1251);
+        setlocale(LC_ALL, "Russian");
+    }
+#else
+    setlocale(LC_ALL, "");
 #endif
-    setlocale(LC_ALL, ".UTF-8");
 
     if (argc > 1 && string(argv[1]) == "--selftest") {
         runValidatorSelfTest();
@@ -2085,7 +2078,7 @@ int main(int argc, char* argv[]) {
     }
 
     cout << "=================================================================\n";
-    cout << "  Music LLM Assistant v2.0 (C++17 | REST API | MIDI & WAV Export)\n";
+    cout << "  Music LLM Assistant (C++17 | REST API | MIDI & WAV Export)\n";
     cout << "=================================================================\n";
     cout << "Выберите режим работы:\n"
         << "  1) Автоматическая аранжировка своей мелодии через LLM API\n"
@@ -2108,25 +2101,24 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    // Режим 1: интерактивный ввод мелодии -> автоматическая 3-шаговая цепочка API
     MelodyInput input = readUserMelody();
     PipelineRunResult res = runChainedPipeline(cfg, input, true);
 
-    saveToFile("last_run_protocol.txt", res.protocolLog);
+    saveTextUtf8("last_run_protocol.txt", res.protocolLog);
     printValidationReport(res.report);
 
     if (res.success) {
         string tableTxt = buildArrangementTableText(input, res.arrangement);
         cout << "\n" << tableTxt;
-        saveToFile("arrangement_result.txt", tableTxt);
+        saveTextUtf8("arrangement_result.txt", tableTxt);
         bool midiOk = exportToMidi("arrangement_result.mid", input, res.arrangement);
         bool wavOk = exportToWav("arrangement_result.wav", input, res.arrangement);
         cout << "\n[УСПЕХ] Аранжировка прошла все проверки (0 замечаний) за "
             << res.totalAttempts << " запросов (" << res.totalLatencyMs << " мс).\n";
         cout << "Сохранено:\n"
             << " - arrangement_result.txt (текстовая партитура)\n"
-            << " - arrangement_result.mid (" << (midiOk ? "Standard MIDI Format 1 — OK" : "ОШИБКА") << ")\n"
-            << " - arrangement_result.wav (" << (wavOk ? "Аудиопревью для прослушивания — OK" : "ОШИБКА") << ")\n"
+            << " - arrangement_result.mid (" << (midiOk ? "Standard MIDI Format 1 - OK, " + to_string(fs::file_size("arrangement_result.mid")) + " байт" : "ОШИБКА") << ")\n"
+            << " - arrangement_result.wav (" << (wavOk ? "Аудиопревью WAV - OK, " + to_string(fs::file_size("arrangement_result.wav")) + " байт" : "ОШИБКА") << ")\n"
             << " - last_run_protocol.txt  (полный протокол вызовов API)\n";
     }
     else {
